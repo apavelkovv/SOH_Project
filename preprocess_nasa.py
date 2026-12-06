@@ -7,10 +7,17 @@ from pathlib import Path
 import numpy as np
 from scipy.io import loadmat
 
-from features import CELLS, DURATION
+from features import (
+    CELLS, DATASET, DURATION, MIN_CHARGE_CURRENT, MIN_WINDOW_SAMPLES,
+    PERCENT, START_VOLTAGE_RANGE, STRICT_GAP_PERCENT, largest_gap,
+)
 
-REQUIRED_DURATIONS = (180, DURATION, 720)
-CUTOFF = 2.75
+DISCHARGE_CUTOFF_V = 2.75
+DISCHARGE_LOAD_A = -1.0
+AMBIENT_TEMPERATURE_C = 24
+REFERENCE_DISCHARGES = 5
+END_TOLERANCE_S = 25
+SECONDS_PER_HOUR = 3600
 
 
 @dataclass
@@ -43,67 +50,58 @@ def capacity_ah(a):
     if a is None:
         return None
     t, v, i, _ = a.T
-    loaded = np.flatnonzero(i < -1.0)
+    loaded = np.flatnonzero(i < DISCHARGE_LOAD_A)
     if not len(loaded):
         return None
     first = loaded[0]
-    stop_candidates = loaded[(v[loaded] <= CUTOFF) & (loaded > first)]
-    if not len(stop_candidates) or v[first] <= CUTOFF:
+    stop_candidates = loaded[
+        (v[loaded] <= DISCHARGE_CUTOFF_V) & (loaded > first)
+    ]
+    if not len(stop_candidates) or v[first] <= DISCHARGE_CUTOFF_V:
         return None
     end = stop_candidates[0]
     stop = end + 1
-    if np.any(i[first:stop] >= -1.0) or v[end - 1] <= CUTOFF:
+    if (
+        np.any(i[first:stop] >= DISCHARGE_LOAD_A)
+        or v[end - 1] <= DISCHARGE_CUTOFF_V
+    ):
         return None
-    fraction = (v[end - 1] - CUTOFF) / (v[end - 1] - v[end])
+    fraction = (v[end - 1] - DISCHARGE_CUTOFF_V) / (v[end - 1] - v[end])
     end_t = t[end - 1] + fraction * (t[end] - t[end - 1])
     end_i = i[end - 1] + fraction * (i[end] - i[end - 1])
     q = (
         np.trapezoid(-np.r_[i[first:end], end_i], np.r_[t[first:end], end_t])
-        / 3600
+        / SECONDS_PER_HOUR
     )
     return float(q) if q > 0 else None
 
 
-def charger_window(a, duration):
-    if a is None:
+def charger_window(trace):
+    if trace is None:
         return None
-    trigger = np.flatnonzero((a[:, 1] >= 3.85) & (a[:, 2] > 1))
-    if not len(trigger) or a[trigger[0], 1] > 3.90:
+    time, voltage, current, _ = trace.T
+    low_voltage, high_voltage = START_VOLTAGE_RANGE
+    starts = np.flatnonzero(
+        (voltage >= low_voltage) & (current > MIN_CHARGE_CURRENT)
+    )
+    if not len(starts) or voltage[starts[0]] > high_voltage:
         return None
-    start = trigger[0]
-    sliced = a[start:].copy()
-    sliced[:, 0] -= sliced[0, 0]
-    sliced = sliced[sliced[:, 0] <= duration]
-    if (
-        len(sliced) < 6
-        or sliced[-1, 0] < duration - 25
-        or not np.all(sliced[:, 2] > 1)
-    ):
-        return None
-    return sliced
 
-
-def valid_charge_window(window, duration):
+    start = starts[0]
+    elapsed = time[start:] - time[start]
+    window = trace[start:][elapsed <= DURATION].copy()
+    window[:, 0] -= time[start]
     if (
-        window.ndim != 2
-        or window.shape[1] != 4
-        or len(window) < 6
-        or not np.isfinite(window).all()
+        len(window) < MIN_WINDOW_SAMPLES
+        or window[-1, 0] < DURATION - END_TOLERANCE_S
+        or np.any(window[:, 2] <= MIN_CHARGE_CURRENT)
     ):
-        return False
-    time = window[:, 0]
-    start, end = 0.2 * duration, 0.8 * duration
-    intervals = np.diff(time)
-    if (
-        time[0] != 0
-        or time[-1] > duration
-        or time[-1] < end
-        or np.any(intervals <= 0)
-        or np.any(window[:, 2] <= 1)
-    ):
-        return False
-    overlaps_center = (time[:-1] < end) & (time[1:] > start)
-    return bool(np.all(intervals[overlaps_center] <= 0.25 * duration))
+        return None
+    window = window[:, [0, 1, 3, 2]]
+    gap = largest_gap(window)
+    if gap is None or gap > STRICT_GAP_PERCENT * DURATION / PERCENT:
+        return None
+    return window
 
 
 def load_cycles(directory: Path, cells=CELLS):
@@ -118,7 +116,7 @@ def load_cycles(directory: Path, cells=CELLS):
             if cycle["type"] == "charge":
                 pending_charge = (index, trace(cycle["data"]))
             elif cycle["type"] == "discharge":
-                if cycle["ambient_temperature"] != 24:
+                if cycle["ambient_temperature"] != AMBIENT_TEMPERATURE_C:
                     raise ValueError(
                         f"Unexpected ambient temperature for {cell}"
                     )
@@ -130,22 +128,13 @@ def load_cycles(directory: Path, cells=CELLS):
                         pairs.append((charge_index, index, capacity, charge))
                 pending_charge = None
 
-        if len(capacities) < 5:
+        if len(capacities) < REFERENCE_DISCHARGES:
             raise ValueError(f"Insufficient capacity records for {cell}")
-        initial_capacity = float(np.median(capacities[:5]))
+        initial_capacity = float(np.median(capacities[:REFERENCE_DISCHARGES]))
         for charge_index, discharge_index, capacity, charge in pairs:
-            window = charger_window(charge, max(REQUIRED_DURATIONS))
-            if window is None:
-                continue
-
-            for duration in REQUIRED_DURATIONS:
-                prefix = window[window[:, 0] <= duration]
-                if len(prefix) < 6 or prefix[-1, 0] < duration - 25:
-                    break
-                if not valid_charge_window(prefix, duration):
-                    break
-            else:
-                soh = 100 * capacity / initial_capacity
+            window = charger_window(charge)
+            if window is not None:
+                soh = PERCENT * capacity / initial_capacity
                 yield Cycle(cell, charge_index, discharge_index, soh, window)
 
 
@@ -157,14 +146,13 @@ def main():
         help="folder with B0005, B0006, B0007, B0018 MAT files",
     )
     parser.add_argument(
-        "--output", type=Path, default=Path("data/nasa_6min.npz")
+        "--output", type=Path, default=DATASET
     )
     args = parser.parse_args()
     cycles = list(load_cycles(args.source))
-    windows = [
-        cycle.samples[cycle.samples[:, 0] <= DURATION][:, [0, 1, 3, 2]]
-        for cycle in cycles
-    ]
+    if not cycles:
+        parser.error("No six-minute windows passed the eligibility checks")
+    windows = [cycle.samples for cycle in cycles]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         args.output,

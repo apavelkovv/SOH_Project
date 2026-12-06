@@ -1,4 +1,4 @@
-"""Train SOH models and export metrics, learning histories and figures."""
+"""Train and evaluate the SOH models on six-minute NASA windows."""
 
 import argparse
 import csv
@@ -8,264 +8,239 @@ from pathlib import Path
 import numpy as np
 
 from features import (
-    MASK_REPEATS,
-    SCENARIOS,
-    apply_scenario,
-    feature,
-    largest_gap,
-    load_windows,
+    DATASET, SCENARIOS, STRICT_GAP_PERCENT, apply_scenario, feature,
+    largest_gap, load_windows,
 )
-from models import GA_SEEDS, fit, fuzzy_design, initialization
+from models import fit, fuzzy_design, initialization
 from neural import fit_mlp
+from training import ValidationProgress, mean_absolute_error
 
 ROOT = Path(__file__).resolve().parent
-METHODS = ("Linear", "Fixed", "ANFIS", "GA", "MLP")
-PREMISE_INPUTS = 2
-
-
-def mean_absolute_error(estimators, features, reference):
-    errors = [
-        np.mean(np.abs(estimator.predict(features) - reference))
-        for estimator in estimators
-    ]
-    return float(np.mean(errors))
+MODEL_LABELS = {
+    "Linear": "Линейная регрессия",
+    "Fixed": "Сугено, фикс. функции",
+    "ANFIS": "ANFIS",
+    "MLP": "MLP",
+}
+ANFIS_PATIENCE = 8
+ERROR_PERCENTILE = 90
 
 
 def activation(estimator, features):
-    normalized = (features - estimator.mean) / estimator.scale
+    normalized = estimator.inputs.transform(features)
     design = fuzzy_design(normalized[None, :], estimator.premises)
     weights = design.weights[0]
     coefficients = estimator.coefficients.reshape(len(weights), -1)
-    outputs = estimator.ymean + estimator.yscale * (
-        design.linear_inputs @ coefficients.T
-    )[0]
-    contributions = weights * outputs
-    assert np.isclose(contributions.sum(), estimator.predict(features)[0])
+    outputs = estimator.target.inverse(
+        (design.linear_inputs @ coefficients.T)[0]
+    )
     return {
         "weights": weights.tolist(),
         "outputs": outputs.tolist(),
-        "contributions": contributions.tolist(),
+        "contributions": (weights * outputs).tolist(),
     }
 
 
-def train_models(train_features, train_soh, val_features, val_soh):
+def train_models(train_x, train_y, val_x, val_y):
+    states = []
     anfis_history = []
+    progress = ValidationProgress(ANFIS_PATIENCE)
 
-    def record_anfis_step(estimator):
-        anfis_history.append(
-            [
-                len(anfis_history),
-                mean_absolute_error([estimator], train_features, train_soh),
-                mean_absolute_error([estimator], val_features, val_soh),
-                estimator.objective,
-            ]
-        )
+    def observe(estimator):
+        step = len(states)
+        val_error = mean_absolute_error(estimator.predict(val_x), val_y)
+        states.append(estimator)
+        anfis_history.append((
+            step, mean_absolute_error(estimator.predict(train_x), train_y),
+            val_error, estimator.objective,
+        ))
+        if progress.should_stop(step, val_error):
+            raise StopIteration
 
-    anfis = fit(
-        "ANFIS",
-        train_features,
-        train_soh,
-        premise_dims=PREMISE_INPUTS,
-        on_step=record_anfis_step,
+    fit("ANFIS", train_x, train_y, on_step=observe)
+    best_iteration = min(
+        range(len(states)), key=lambda index: anfis_history[index][2]
     )
-    mlp, mlp_history, best_epoch = fit_mlp(
-        train_features, train_soh, val_features, val_soh
-    )
-    fixed = fit(
-        "Fixed", train_features, train_soh, premise_dims=PREMISE_INPUTS
-    )
-    ga_runs = [
-        fit("GA", train_features, train_soh, seed, premise_dims=PREMISE_INPUTS)
-        for seed in GA_SEEDS
-    ]
+    mlp, mlp_history, best_epoch = fit_mlp(train_x, train_y, val_x, val_y)
     estimators = {
-        "Linear": [fit("Linear", train_features, train_soh)],
-        "Fixed": [fixed],
-        "ANFIS": [anfis],
-        "GA": ga_runs,
-        "MLP": [mlp],
+        "Linear": fit("Linear", train_x, train_y),
+        "Fixed": fit("Fixed", train_x, train_y),
+        "ANFIS": states[best_iteration],
+        "MLP": mlp,
     }
-    return estimators, anfis_history, mlp_history, best_epoch
+    details = {
+        "anfis": anfis_history,
+        "mlp": mlp_history,
+        "best_iteration": best_iteration,
+        "best_epoch": best_epoch,
+    }
+    return estimators, details
 
 
-def collect_examples(windows, reference, test_indices, estimators):
-    positions = np.linspace(0, len(test_indices) - 1, 3, dtype=int)
-    examples = []
-    for index in test_indices[positions]:
-        variants = []
-        for scenario in SCENARIOS:
-            window = apply_scenario(windows[index], index, 0, scenario)
-            gap = largest_gap(window)
-            features = feature(window, scenario[2], True)
-            predictions = None
-            rules = None
-
-            if features is not None:
-                predictions = {
-                    name: float(
-                        np.mean(
-                            [
-                                estimator.predict(features)[0]
-                                for estimator in runs
-                            ]
-                        )
-                    )
-                    for name, runs in estimators.items()
-                }
-                rules = activation(estimators["ANFIS"][0], features)
-
-            variants.append(
-                {
-                    "points": np.around(window, 8).tolist(),
-                    "gap": gap,
-                    "features": (
-                        None if features is None else features.tolist()
-                    ),
-                    "predictions": predictions,
-                    "rules": rules,
-                }
-            )
-        examples.append({"soh": float(reference[index]), "variants": variants})
-    return examples
+def split_cells(cells, test_cell):
+    ordered = list(np.unique(cells))
+    val_cell = ordered[(ordered.index(test_cell) + 1) % len(ordered)]
+    test = cells == test_cell
+    validation = cells == val_cell
+    return ~(test | validation), validation, test
 
 
-def evaluate_scenario(
-    windows, reference, test_indices, estimators, test_cell, val_cell, scenario
-):
-    kind, removed_pct, gap_limit = scenario
-    repeats = 1 if kind == "clean" else MASK_REPEATS
-    accepted_features = []
-    accepted_soh = []
-    for index in test_indices:
-        for repeat in range(repeats):
+def clean_features(windows):
+    features = [feature(window, STRICT_GAP_PERCENT) for window in windows]
+    if any(values is None for values in features):
+        raise ValueError("A clean window failed the feature checks")
+    return np.stack(features)
+
+
+def collect_example(windows, reference, index, estimators):
+    variants = []
+    for scenario in SCENARIOS:
+        window = apply_scenario(windows[index], index, 0, scenario)
+        features = feature(window, scenario.gap_limit)
+        variants.append({
+            "kind": scenario.kind,
+            "gap_limit_pct": scenario.gap_limit,
+            "points": window[:, :3].tolist(),
+            "gap": largest_gap(window),
+            "features": None if features is None else features.tolist(),
+            "predictions": None if features is None else {
+                name: float(estimator.predict(features)[0])
+                for name, estimator in estimators.items()
+            },
+            "rules": None if features is None else activation(
+                estimators["ANFIS"], features
+            ),
+        })
+    return {"soh": float(reference[index]), "variants": variants}
+
+
+def evaluate_scenario(windows, clean, reference, indices, models, scenario):
+    accepted, original, truth = [], [], []
+    for index in indices:
+        for repeat in range(scenario.repeats):
             window = apply_scenario(windows[index], index, repeat, scenario)
-            features = feature(window, gap_limit, True)
+            features = feature(window, scenario.gap_limit)
             if features is not None:
-                accepted_features.append(features)
-                accepted_soh.append(reference[index])
+                accepted.append(features)
+                original.append(clean[index])
+                truth.append(reference[index])
 
     row = {
-        "cell": test_cell,
-        "validation": val_cell,
-        "kind": kind,
-        "removed_pct": removed_pct,
-        "gap_limit_pct": gap_limit,
-        "accepted": len(accepted_features),
-        "attempts": len(test_indices) * repeats,
+        "kind": scenario.kind,
+        "removed_pct": scenario.removed_pct,
+        "gap_limit_pct": scenario.gap_limit,
+        "accepted": len(accepted),
+        "attempts": len(indices) * scenario.repeats,
     }
-    matrix = np.asarray(accepted_features)
-    truth = np.asarray(accepted_soh)
-    for name, runs in estimators.items():
-        row[name] = (
-            mean_absolute_error(runs, matrix, truth) if len(truth) else None
+    for name, estimator in models.items():
+        errors = (
+            np.abs(estimator.predict(accepted) - truth) if accepted else []
+        )
+        row[name] = float(np.mean(errors)) if accepted else None
+        row[f"{name}_p90"] = (
+            float(np.percentile(errors, ERROR_PERCENTILE))
+            if accepted else None
+        )
+        row[f"{name}_matched_clean"] = (
+            mean_absolute_error(estimator.predict(original), truth)
+            if accepted else None
         )
     return row
 
 
 def summarize_scenarios(rows):
     summaries = []
-    for kind, removed_pct, gap_limit in SCENARIOS:
+    for scenario in SCENARIOS:
         matching = [
-            row
-            for row in rows
+            row for row in rows
             if (row["kind"], row["removed_pct"], row["gap_limit_pct"])
-            == (kind, removed_pct, gap_limit)
+            == tuple(scenario)
         ]
         summary = {
+            "kind": scenario.kind,
+            "removed_pct": scenario.removed_pct,
+            "gap_limit_pct": scenario.gap_limit,
             "accepted": sum(row["accepted"] for row in matching),
             "attempts": sum(row["attempts"] for row in matching),
         }
-        for name in METHODS:
-            errors = [row[name] for row in matching if row[name] is not None]
-            summary[name] = float(np.mean(errors)) if errors else None
+        for name in MODEL_LABELS:
+            for column in (name, f"{name}_p90", f"{name}_matched_clean"):
+                values = [
+                    row[column] for row in matching if row[column] is not None
+                ]
+                summary[column] = float(np.mean(values)) if values else None
         summaries.append(summary)
     return summaries
 
 
-def run_experiment():
-    windows, cells, reference = load_windows()
-    features = np.stack([feature(window, 25, True) for window in windows])
-    ordered_cells = list(np.unique(cells))
-    fold_details = {}
-    rows = []
-    for index, test_cell in enumerate(ordered_cells):
-        val_cell = ordered_cells[(index + 1) % len(ordered_cells)]
-        test_mask = cells == test_cell
-        val_mask = cells == val_cell
-        train_mask = ~(test_mask | val_mask)
-        estimators, anfis_history, mlp_history, best_epoch = train_models(
-            features[train_mask],
-            reference[train_mask],
-            features[val_mask],
-            reference[val_mask],
+def run_experiment(dataset=DATASET):
+    windows, cells, reference = load_windows(dataset)
+    features = clean_features(windows)
+    folds, rows = {}, []
+    for cell in np.unique(cells):
+        train, validation, test = split_cells(cells, cell)
+        estimators, training = train_models(
+            features[train], reference[train],
+            features[validation], reference[validation],
         )
-        test_indices = np.flatnonzero(test_mask)
-        test_features = features[test_mask]
-        fold_details[test_cell] = {
-            "validation": val_cell,
-            "training": [
-                cell
-                for cell in ordered_cells
-                if cell not in (test_cell, val_cell)
-            ],
-            "n_train": int(train_mask.sum()),
-            "n_val": int(val_mask.sum()),
-            "n_test": int(test_mask.sum()),
-            "anfis": anfis_history,
-            "mlp": mlp_history,
-            "best_epoch": best_epoch,
-            "initial": initialization(PREMISE_INPUTS).tolist(),
-            "learned": estimators["ANFIS"][0].premises.tolist(),
-            "examples": collect_examples(
-                windows, reference, test_indices, estimators
+        model = estimators["ANFIS"]
+        indices = np.flatnonzero(test)
+        folds[cell] = {
+            "training": np.unique(cells[train]).tolist(),
+            "validation": cells[validation][0],
+            "n_train": int(train.sum()),
+            "n_val": int(validation.sum()),
+            "n_test": int(test.sum()),
+            **training,
+            "initial": initialization(features.shape[1]).tolist(),
+            "learned": model.premises.tolist(),
+            "coefficients": model.coefficients.tolist(),
+            "feature_mean": model.inputs.mean.tolist(),
+            "feature_scale": model.inputs.scale.tolist(),
+            "soh_mean": float(model.target.mean),
+            "soh_scale": float(model.target.scale),
+            "example": collect_example(
+                windows, reference, indices[0], estimators
             ),
             "pred": {
-                name: np.mean(
-                    [model.predict(test_features) for model in runs], axis=0
-                ).tolist()
-                for name, runs in estimators.items()
+                name: estimator.predict(features[test]).tolist()
+                for name, estimator in estimators.items()
             },
-            "truth": reference[test_mask].tolist(),
+            "truth": reference[test].tolist(),
         }
         for scenario in SCENARIOS:
-            rows.append(
-                evaluate_scenario(
-                    windows,
-                    reference,
-                    test_indices,
-                    estimators,
-                    test_cell,
-                    val_cell,
-                    scenario,
-                )
+            row = evaluate_scenario(
+                windows, features, reference, indices, estimators, scenario
             )
+            rows.append({"cell": cell, **row})
         print(
-            f"Test {test_cell}, validation {val_cell}: "
-            f"ANFIS {len(anfis_history) - 1} iterations, "
-            f"MLP epoch {best_epoch}"
+            f"{cell}: ANFIS {training['best_iteration']}/"
+            f"{len(training['anfis']) - 1}, MLP {training['best_epoch']}/"
+            f"{len(training['mlp']) - 1} (selected / completed)"
         )
 
-    return {"folds": fold_details, "summary": summarize_scenarios(rows)}, rows
+    return {"folds": folds, "summary": summarize_scenarios(rows)}, rows
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "results")
+    parser.add_argument("--dataset", type=Path, default=DATASET)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    payload, rows = run_experiment()
+    details, rows = run_experiment(args.dataset)
 
-    metrics = args.out / "training_metrics.csv"
-    with metrics.open("w", newline="", encoding="utf-8") as stream:
+    with (args.out / "training_metrics.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    details = args.out / "training_details.json"
-    details.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+    (args.out / "training_details.json").write_text(
+        json.dumps(details, allow_nan=False, indent=2), encoding="utf-8"
+    )
 
     from plots import create_figures
 
-    create_figures(payload, args.out)
+    create_figures(details, MODEL_LABELS, args.out)
     print(args.out)
 
 
